@@ -3,6 +3,8 @@
 // Ejecuta: node seo-agent-dogs.mjs
 
 import "dotenv/config";
+import fs from "fs/promises";
+import path from "path";
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4.1";
@@ -12,8 +14,8 @@ const WP_USER = process.env.WP_USER;
 const WP_APP_PASSWORD = process.env.WP_APP_PASSWORD;
 const WP_POST_STATUS = process.env.WP_POST_STATUS || "draft";
 
-if (!OPENAI_API_KEY || !WP_BASE_URL || !WP_USER || !WP_APP_PASSWORD) {
-  console.error("Faltan variables en .env (OPENAI_API_KEY, WP_BASE_URL, WP_USER, WP_APP_PASSWORD).");
+if (!OPENAI_API_KEY) {
+  console.error("Falta OPENAI_API_KEY en .env");
   process.exit(1);
 }
 
@@ -50,7 +52,8 @@ const keywords = [
   "cómo cortar las uñas a un perro"
 ];
 
-// --- Helpers ---
+// -------------------- Helpers --------------------
+
 function basicAuthHeader(user, appPassword) {
   const token = Buffer.from(`${user}:${appPassword}`).toString("base64");
   return `Basic ${token}`;
@@ -59,7 +62,8 @@ function basicAuthHeader(user, appPassword) {
 function slugify(str) {
   return str
     .toLowerCase()
-    .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // quita acentos
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9\s-]/g, "")
     .trim()
     .replace(/\s+/g, "-")
@@ -67,11 +71,62 @@ function slugify(str) {
     .slice(0, 80);
 }
 
+function bestEffortJsonTrim(text) {
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first === -1 || last === -1 || last <= first) return text;
+  return text.slice(first, last + 1);
+}
+
+async function safeReadJson(res, label) {
+  const contentType = res.headers.get("content-type") || "";
+  const text = await res.text();
+
+  console.log(`\n[${label}] status=${res.status}`);
+  console.log(`[${label}] content-type=${contentType}`);
+  console.log(`[${label}] body preview=${text.slice(0, 300)}\n`);
+
+  if (!contentType.includes("application/json")) {
+    throw new Error(`${label} no devolvió JSON. Mira el body preview de arriba.`);
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${label} devolvió JSON inválido.`);
+  }
+}
+
+function extractTextFromResponses(apiJson) {
+  const output = apiJson?.output;
+  if (Array.isArray(output)) {
+    let acc = "";
+    for (const item of output) {
+      const content = item?.content;
+      if (Array.isArray(content)) {
+        for (const c of content) {
+          if (c?.type === "output_text" && typeof c?.text === "string") {
+            acc += c.text;
+          }
+        }
+      }
+    }
+    if (acc.trim()) return acc.trim();
+  }
+
+  if (typeof apiJson?.output_text === "string") {
+    return apiJson.output_text.trim();
+  }
+
+  throw new Error("No pude extraer texto de la respuesta de OpenAI.");
+}
+
+// -------------------- OpenAI --------------------
+
 async function openaiGenerateArticle({ keyword, siteName = "Tu Blog de Perros" }) {
-  // Pedimos JSON estricto para que sea fácil de parsear.
   const prompt = `
 Eres un redactor SEO experto en perros. Devuelve SOLO un JSON válido (sin markdown).
-Idioma: español (España), tono claro y cercano.
+Idioma: español de España, tono claro y cercano.
 
 Objetivo:
 Crear un artículo SEO para la keyword principal.
@@ -80,14 +135,14 @@ Keyword principal: "${keyword}"
 
 Reglas:
 - 1200 a 1800 palabras.
-- No inventes estudios ni cifras. Si falta evidencia, usa lenguaje condicional.
-- Incluye: Title SEO (<=60), Meta description (<=155), Slug, Excerpt (<=160).
-- Contenido en HTML (válido para WordPress): usa <h2>, <h3>, <p>, <ul>/<li>, <table>.
-- Incluye una tabla útil (por ejemplo: señales / posibles causas / qué hacer).
-- Incluye sección "Cuándo consultar con un veterinario" con enfoque prudente.
-- Añade 6-8 FAQs al final (preguntas cortas + respuestas breves).
+- No inventes estudios ni cifras. Si falta evidencia, usa lenguaje prudente.
+- Incluye: title_seo, meta_description, slug, excerpt, html.
+- Contenido en HTML válido para WordPress: usa <h2>, <h3>, <p>, <ul>, <li>, <table>.
+- Incluye una tabla útil.
+- Incluye una sección "Cuándo consultar con un veterinario".
+- Añade 6-8 FAQs al final.
 - Añade 3 sugerencias de enlaces internos como placeholders: [Enlace interno: ...]
-- Nada de recomendaciones peligrosas (medicación humana, dosis, etc.).
+- Nada de recomendaciones peligrosas.
 
 Formato de salida EXACTO:
 {
@@ -111,67 +166,48 @@ Nombre del sitio: "${siteName}"
     body: JSON.stringify({
       model: OPENAI_MODEL,
       input: prompt,
-      // Un margen razonable. Si quieres artículos más largos, sube esto.
       max_output_tokens: 2200
     })
   });
 
+  const data = await safeReadJson(res, "OpenAI");
+
   if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`OpenAI error ${res.status}: ${txt}`);
+    throw new Error(`OpenAI error ${res.status}: ${JSON.stringify(data)}`);
   }
 
-  const data = await res.json();
-
-  // Extraemos texto de salida de forma robusta (Responses API devuelve items).
   const outText = extractTextFromResponses(data);
+
   let parsed;
   try {
     parsed = JSON.parse(outText);
-  } catch (e) {
-    // Si el modelo devolvió algo extra, intentamos “recortar” al primer/último { }.
+  } catch {
     const trimmed = bestEffortJsonTrim(outText);
     parsed = JSON.parse(trimmed);
   }
 
-  // Fallbacks por si algo falta
   if (!parsed.slug || typeof parsed.slug !== "string") parsed.slug = slugify(keyword);
   if (!parsed.title_seo) parsed.title_seo = keyword;
-  if (!parsed.meta_description) parsed.meta_description = `Guía clara sobre: ${keyword}. Señales, causas comunes y qué hacer.`;
-  if (!parsed.excerpt) parsed.excerpt = `Guía práctica sobre: ${keyword}.`;
-  if (!parsed.html || typeof parsed.html !== "string") throw new Error("El modelo no devolvió campo html válido.");
+  if (!parsed.meta_description) {
+    parsed.meta_description = `Guía clara sobre ${keyword}. Causas comunes, señales y qué hacer.`;
+  }
+  if (!parsed.excerpt) {
+    parsed.excerpt = `Guía práctica sobre ${keyword}.`;
+  }
+  if (!parsed.html || typeof parsed.html !== "string") {
+    throw new Error("El modelo no devolvió un campo html válido.");
+  }
 
   return parsed;
 }
 
-function extractTextFromResponses(apiJson) {
-  // Respuestas típicas: output: [{ content: [{ type:"output_text", text:"..." }]}]
-  const output = apiJson?.output;
-  if (Array.isArray(output)) {
-    let acc = "";
-    for (const item of output) {
-      const content = item?.content;
-      if (Array.isArray(content)) {
-        for (const c of content) {
-          if (c?.type === "output_text" && typeof c?.text === "string") acc += c.text;
-        }
-      }
-    }
-    if (acc.trim()) return acc.trim();
-  }
-  // Fallback: a veces hay output_text arriba
-  if (typeof apiJson?.output_text === "string") return apiJson.output_text.trim();
-  throw new Error("No pude extraer texto de la respuesta de OpenAI.");
-}
-
-function bestEffortJsonTrim(text) {
-  const first = text.indexOf("{");
-  const last = text.lastIndexOf("}");
-  if (first === -1 || last === -1 || last <= first) return text;
-  return text.slice(first, last + 1);
-}
+// -------------------- WordPress --------------------
 
 async function wpCreatePost({ title, html, slug, excerpt }) {
+  if (!WP_BASE_URL || !WP_USER || !WP_APP_PASSWORD) {
+    throw new Error("Faltan variables de WordPress en .env");
+  }
+
   const url = `${WP_BASE_URL.replace(/\/$/, "")}/wp-json/wp/v2/posts`;
 
   const res = await fetch(url, {
@@ -189,35 +225,91 @@ async function wpCreatePost({ title, html, slug, excerpt }) {
     })
   });
 
-  const data = await res.json();
+  const data = await safeReadJson(res, "WordPress");
+
   if (!res.ok) {
     throw new Error(`WP error ${res.status}: ${JSON.stringify(data)}`);
   }
+
   return data;
 }
 
+// -------------------- Fallback local --------------------
+
+async function saveArticleLocally({ title, slug, excerpt, html, metaDescription }) {
+  const dir = path.join(process.cwd(), "articulos");
+  await fs.mkdir(dir, { recursive: true });
+
+  const finalSlug = slug || slugify(title);
+
+  const content = `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>${escapeHtml(title)}</title>
+  <meta name="description" content="${escapeHtml(metaDescription || excerpt || "")}">
+</head>
+<body>
+  <h1>${escapeHtml(title)}</h1>
+  <p><strong>Slug:</strong> ${escapeHtml(finalSlug)}</p>
+  <p><strong>Excerpt:</strong> ${escapeHtml(excerpt || "")}</p>
+  <hr>
+  ${html}
+</body>
+</html>`;
+
+  const filePath = path.join(dir, `${finalSlug}.html`);
+  await fs.writeFile(filePath, content, "utf8");
+  return filePath;
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+// -------------------- Main --------------------
+
 async function run() {
-  // Puedes cambiar esto a 30 para publicar todo (yo recomiendo empezar con 3–5).
   const HOW_MANY = 5;
 
   for (let i = 0; i < Math.min(HOW_MANY, keywords.length); i++) {
     const kw = keywords[i];
     console.log(`\n=== (${i + 1}/${HOW_MANY}) Generando: ${kw}`);
 
-    const article = await openaiGenerateArticle({ keyword: kw, siteName: "Guía Canina" });
+    const article = await openaiGenerateArticle({
+      keyword: kw,
+      siteName: "Guía Canina"
+    });
 
     console.log(`Título: ${article.title_seo}`);
     console.log(`Slug: ${article.slug}`);
 
-    const wpPost = await wpCreatePost({
-      title: article.title_seo,
-      html: article.html,
-      slug: article.slug,
-      excerpt: article.excerpt
-    });
+    try {
+      const wpPost = await wpCreatePost({
+        title: article.title_seo,
+        html: article.html,
+        slug: article.slug,
+        excerpt: article.excerpt
+      });
 
-    console.log(`✅ Publicado en WP (status=${wpPost.status}) ID=${wpPost.id}`);
-    console.log(`URL: ${wpPost.link}`);
+      console.log(`✅ Publicado en WP (status=${wpPost.status}) ID=${wpPost.id}`);
+      console.log(`URL: ${wpPost.link}`);
+    } catch (wpError) {
+      console.error(`⚠️ Falló WordPress: ${wpError.message}`);
+      const savedPath = await saveArticleLocally({
+        title: article.title_seo,
+        slug: article.slug,
+        excerpt: article.excerpt,
+        html: article.html,
+        metaDescription: article.meta_description
+      });
+      console.log(`✅ Guardado en local: ${savedPath}`);
+    }
   }
 
   console.log("\nHecho.");
